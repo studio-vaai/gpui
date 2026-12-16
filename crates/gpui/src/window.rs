@@ -1,3 +1,4 @@
+// Modified for studio vaai. Replay accessible children and paint listeners in retained ranges.
 #[cfg(feature = "profiler")]
 use crate::DebugFrameOverlayMode;
 #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1056,6 +1057,7 @@ pub(crate) struct Frame {
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
     accessed_element_states: Vec<(GlobalElementId, TypeId)>,
     pub(crate) mouse_listeners: Vec<Option<AnyMouseListener>>,
+    a11y_listeners: Vec<Option<a11y::ActionListener>>,
     pub(crate) dispatch_tree: DispatchTree,
     pub(crate) scene: Scene,
     pub(crate) hitboxes: Vec<Hitbox>,
@@ -1078,6 +1080,7 @@ pub(crate) struct Frame {
 
 #[derive(Clone, Default)]
 pub(crate) struct PrepaintStateIndex {
+    a11y: a11y::PrepaintIndex,
     hitboxes_index: usize,
     tooltips_index: usize,
     deferred_draws_index: usize,
@@ -1092,6 +1095,7 @@ pub(crate) struct PaintIndex {
     #[cfg(any(test, feature = "test-support"))]
     debug_bounds_index: usize,
     mouse_listeners_index: usize,
+    a11y_listeners_index: usize,
     input_handlers_index: usize,
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
@@ -1114,6 +1118,7 @@ impl Frame {
             element_states: FxHashMap::default(),
             accessed_element_states: Vec::new(),
             mouse_listeners: Vec::new(),
+            a11y_listeners: Vec::new(),
             dispatch_tree,
             scene: Scene::default(),
             hitboxes: Vec::new(),
@@ -1142,6 +1147,7 @@ impl Frame {
         self.element_states.clear();
         self.accessed_element_states.clear();
         self.mouse_listeners.clear();
+        self.a11y_listeners.clear();
         self.dispatch_tree.clear();
         self.scene.clear();
         self.input_handlers.clear();
@@ -2044,6 +2050,11 @@ impl Window {
 
         let accessibility_force_disabled = cx.accessibility_force_disabled;
         let a11y_active_flag = Arc::new(AtomicBool::new(false));
+        let a11y = A11y::new(
+            a11y_active_flag.clone(),
+            accessibility_force_disabled,
+            initial_window_title.clone(),
+        );
 
         #[cfg(not(target_family = "wasm"))]
         if !accessibility_force_disabled {
@@ -2065,8 +2076,10 @@ impl Window {
             platform_window.a11y_init(crate::A11yCallbacks {
                 activation: {
                     let active_flag = a11y_active_flag.clone();
+                    let needs_snapshot = a11y.needs_snapshot.clone();
                     Box::new(move || {
                         log::info!("Accessibility activated");
+                        needs_snapshot.store(true, SeqCst);
                         active_flag.store(true, SeqCst);
                         activation_sender
                             .send_blocking(())
@@ -2808,11 +2821,7 @@ impl Window {
             inspector: None,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
-            a11y: A11y::new(
-                a11y_active_flag,
-                accessibility_force_disabled,
-                initial_window_title,
-            ),
+            a11y,
         })
     }
 
@@ -4456,9 +4465,13 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         self.tooltip_bounds.take();
 
+        let previously_active = self.a11y.is_active();
         self.a11y.sync_active_flag();
         if self.a11y.is_active() {
-            self.a11y.begin_frame();
+            self.refreshing |= self.a11y.begin_frame();
+        } else if previously_active {
+            self.a11y.deactivate();
+            self.refreshing = true;
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
@@ -4560,7 +4573,9 @@ impl Window {
         self.a11y.sync_active_flag();
         let a11y_active_end_of_frame = self.a11y.is_active();
 
-        let should_send_a11y_update = a11y_active_start_of_frame && a11y_active_end_of_frame;
+        let should_send_a11y_update = a11y_active_start_of_frame
+            && a11y_active_end_of_frame
+            && !self.a11y.needs_snapshot.load(SeqCst);
 
         if a11y_active_start_of_frame {
             // Harvest frame metadata for the debug dump while the live window
@@ -4571,9 +4586,11 @@ impl Window {
                 tab_stop_count: self.next_frame.tab_stops.tab_stop_count(),
             };
             // clear the builder state regardless
+            let previous_focus = self.a11y.last_focus();
             let tree_update = self.a11y.end_frame(frame_info);
-
-            if should_send_a11y_update {
+            if !should_send_a11y_update {
+                self.a11y.deactivate();
+            } else if !tree_update.nodes.is_empty() || previous_focus != Some(tree_update.focus) {
                 log::debug!(
                     "Sending a11y tree update: {} nodes",
                     tree_update.nodes.len()
@@ -4787,6 +4804,7 @@ impl Window {
 
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
+            a11y: self.a11y.prepaint_index(),
             hitboxes_index: self.next_frame.hitboxes.len(),
             tooltips_index: self.next_frame.tooltip_requests.len(),
             deferred_draws_index: self.next_frame.deferred_draws.len(),
@@ -4797,6 +4815,10 @@ impl Window {
     }
 
     pub(crate) fn reuse_prepaint(&mut self, range: Range<PrepaintStateIndex>) {
+        if self.is_a11y_active() {
+            self.a11y
+                .reuse_prepaint(range.start.a11y..range.end.a11y, self.focus);
+        }
         self.next_frame.hitboxes.extend(
             self.rendered_frame.hitboxes[range.start.hitboxes_index..range.end.hitboxes_index]
                 .iter()
@@ -4854,6 +4876,7 @@ impl Window {
             #[cfg(any(test, feature = "test-support"))]
             debug_bounds_index: self.next_frame.debug_bounds_records.len(),
             mouse_listeners_index: self.next_frame.mouse_listeners.len(),
+            a11y_listeners_index: self.next_frame.a11y_listeners.len(),
             input_handlers_index: self.next_frame.input_handlers.len(),
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
@@ -4883,6 +4906,12 @@ impl Window {
                 [range.start.input_handlers_index..range.end.input_handlers_index]
                 .iter_mut()
                 .map(|handler| handler.take()),
+        );
+        self.next_frame.a11y_listeners.extend(
+            self.rendered_frame.a11y_listeners
+                [range.start.a11y_listeners_index..range.end.a11y_listeners_index]
+                .iter_mut()
+                .map(Option::take),
         );
         self.next_frame.mouse_listeners.extend(
             self.rendered_frame.mouse_listeners
@@ -5044,8 +5073,12 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        let accessibility = self.is_a11y_active().then(|| self.a11y.nodes.checkpoint());
         let result = f(self);
         if result.is_err() {
+            if let Some(checkpoint) = accessibility {
+                self.a11y.nodes.rollback(index.a11y, checkpoint);
+            }
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame
                 .tooltip_requests
@@ -8042,6 +8075,51 @@ impl Window {
         self.a11y.is_active()
     }
 
+    /// Attach a test adapter to a headless window, or detach it with None.
+    /// Delivers the same initial tree and incremental updates as a platform.
+    #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+    pub fn simulate_accessibility(
+        &mut self,
+        mut adapter: Option<Box<dyn FnMut(accesskit::TreeUpdate)>>,
+    ) {
+        let window = self
+            .platform_window
+            .as_test()
+            .expect("requires a test window");
+        let initial = {
+            let state = window.0.lock();
+            let callbacks = state
+                .a11y_callbacks
+                .as_ref()
+                .expect("accessibility is disabled");
+            if adapter.is_some() {
+                (callbacks.activation)()
+            } else {
+                (callbacks.deactivation)();
+                None
+            }
+        };
+        if let (Some(update), Some(receive)) = (initial, adapter.as_mut()) {
+            receive(update);
+        }
+        window.0.lock().a11y_update = adapter;
+    }
+
+    /// Deliver an action through the adapter callback and normal event queue.
+    #[cfg(all(any(test, feature = "test-support"), not(target_family = "wasm")))]
+    pub fn simulate_accessibility_action(&mut self, request: accesskit::ActionRequest) {
+        let window = self
+            .platform_window
+            .as_test()
+            .expect("requires a test window");
+        let state = window.0.lock();
+        (state
+            .a11y_callbacks
+            .as_ref()
+            .expect("accessibility is disabled")
+            .action)(request);
+    }
+
     /// Debug representation of the last frame's accessibility information.
     pub fn debug_a11y_tree_json(&self) -> Option<String> {
         self.a11y.debug_tree_json()
@@ -8058,32 +8136,31 @@ impl Window {
         action: accesskit::Action,
         listener: impl FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static,
     ) {
-        self.a11y
-            .action_listeners
-            .entry(node_id)
-            .or_default()
-            .push((action, Box::new(listener)));
+        self.next_frame
+            .a11y_listeners
+            .push(Some(a11y::ActionListener {
+                id: node_id,
+                action,
+                listener: Box::new(listener),
+            }));
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn handle_a11y_action(&mut self, request: accesskit::ActionRequest, cx: &mut App) {
-        // Take listeners out temporarily so the closures can borrow Window
-        // mutably, then restore them afterward.
-        if let Some(mut listeners) = self.a11y.action_listeners.remove(&request.target_node) {
-            let extra_data = request.data.as_ref();
-            let mut matched = false;
-            for (action, listener) in &mut listeners {
-                if *action == request.action {
-                    listener(extra_data, self, cx);
-                    matched = true;
-                }
+        if !self.is_a11y_active() || !self.a11y.nodes.contains_rendered_node(request.target_node) {
+            return;
+        }
+        let mut listeners = mem::take(&mut self.rendered_frame.a11y_listeners);
+        let mut matched = false;
+        for binding in listeners.iter_mut().flatten() {
+            if binding.id == request.target_node && binding.action == request.action {
+                (binding.listener)(request.data.as_ref(), self, cx);
+                matched = true;
             }
-            self.a11y
-                .action_listeners
-                .insert(request.target_node, listeners);
-            if matched {
-                return;
-            }
+        }
+        self.rendered_frame.a11y_listeners = listeners;
+        if matched {
+            return;
         }
 
         // Fall back to built-in action handling.

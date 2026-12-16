@@ -1,11 +1,8 @@
+// Modified for studio vaai. Inspect the retained tree instead of cloning every update.
 //! Developer tooling for inspecting the accessibility tree.
 //!
-//! [`A11yDebug`] retains the last [`TreeUpdate`] sent to the platform adapter so
-//! it can be serialized on demand (see
-//! [`crate::Window::debug_a11y_tree_json`]). In `cfg(debug_assertions)` builds,
-//! we capture extra info.
-
-use accesskit::{Action, NodeId, TreeUpdate};
+//! Debug dumps walk the live tree on demand, including cached subtrees.
+use accesskit::{Action, NodeId};
 use gpui_util::collections::FxHashMap;
 
 use crate::{Pixels, SharedString, Size};
@@ -22,6 +19,8 @@ struct CapturedFrame {
     frame_number: u64,
     window_title: Option<SharedString>,
     node_count: usize,
+    built_node_count: usize,
+    changed_node_count: usize,
     tab_stop_count: usize,
     viewport_size: Size<Pixels>,
     scale_factor: f32,
@@ -55,7 +54,6 @@ pub(crate) struct NodeCreator {
 
 #[derive(Default)]
 pub(crate) struct A11yDebug {
-    last_tree_update: Option<TreeUpdate>,
     last_gpui_focus: Option<NodeId>,
     last_active_descendant: Option<NodeId>,
     /// Monotonic counter incremented on each captured frame, so a re-dump makes
@@ -63,22 +61,19 @@ pub(crate) struct A11yDebug {
     frame_number: u64,
     /// Metadata about the most recently captured frame.
     last_frame: Option<CapturedFrame>,
-    #[cfg(debug_assertions)]
-    last_node_info: FxHashMap<NodeId, NodeDebugInfo>,
 }
 
 impl A11yDebug {
     pub(crate) fn capture(
         &mut self,
-        update: &TreeUpdate,
-        gpui_focus: Option<NodeId>,
-        active_descendant: Option<NodeId>,
+        tree: &super::A11yNodeBuilder,
+        built_node_count: usize,
+        changed_node_count: usize,
         window_title: Option<&SharedString>,
         frame: FrameDebugInfo,
     ) {
-        self.last_tree_update = Some(update.clone());
-        self.last_gpui_focus = gpui_focus;
-        self.last_active_descendant = active_descendant;
+        self.last_gpui_focus = tree.focus;
+        self.last_active_descendant = tree.active_descendant;
         self.frame_number += 1;
         self.last_frame = Some(CapturedFrame {
             rendered_at: jiff::Zoned::now()
@@ -86,37 +81,42 @@ impl A11yDebug {
                 .to_string(),
             frame_number: self.frame_number,
             window_title: window_title.cloned(),
-            node_count: update.nodes.len(),
+            node_count: tree.retained.len(),
+            built_node_count,
+            changed_node_count,
             tab_stop_count: frame.tab_stop_count,
             viewport_size: frame.viewport_size,
             scale_factor: frame.scale_factor,
         });
     }
 
-    #[cfg(debug_assertions)]
-    pub(crate) fn capture_node_info(&mut self, node_info: &FxHashMap<NodeId, NodeDebugInfo>) {
-        self.last_node_info = node_info.clone();
-    }
-
-    /// Serialize the last tree update to a readable JSON string. Node ids are
-    /// replaced with short ephemeral ids (`a`, `b`, ..., `z`, `aa`, ...).
-    pub(crate) fn to_json(&self) -> Option<String> {
-        let update = self.last_tree_update.as_ref()?;
-
+    pub(super) fn to_json(&self, tree: &super::A11yNodeBuilder) -> Option<String> {
+        self.last_frame.as_ref()?;
+        tree.retained.get(&super::ROOT_NODE_ID)?;
+        // Preserve the builder's child-first traversal and stable short ids.
+        fn collect(id: NodeId, tree: &super::A11yNodeBuilder, ordered: &mut Vec<NodeId>) {
+            for child in tree.retained[&id].children() {
+                collect(*child, tree, ordered);
+            }
+            ordered.push(id);
+        }
+        let mut ordered = Vec::with_capacity(tree.retained.len());
+        collect(super::ROOT_NODE_ID, tree, &mut ordered);
         let mut ephemeral: FxHashMap<NodeId, String> = FxHashMap::default();
-        for (index, (id, _)) in update.nodes.iter().enumerate() {
+        for (index, id) in ordered.iter().enumerate() {
             ephemeral.insert(*id, ephemeral_id(index));
         }
 
         let mut nodes = serde_json::Map::new();
-        for (id, node) in &update.nodes {
+        for id in &ordered {
+            let node = &tree.retained[id];
             let key = ephemeral
                 .get(id)
                 .cloned()
                 .unwrap_or_else(|| id.0.to_string());
             #[cfg(debug_assertions)]
-            let provenance = self
-                .last_node_info
+            let provenance = tree
+                .node_info
                 .get(id)
                 .map(|info| NodeProvenance {
                     element_id: info.element_id.as_deref(),
@@ -139,6 +139,8 @@ impl A11yDebug {
                 "frame_number": frame.frame_number,
                 "window_title": frame.window_title.as_ref().map(|title| title.to_string()),
                 "node_count": frame.node_count,
+                "built_node_count": frame.built_node_count,
+                "changed_node_count": frame.changed_node_count,
                 "tab_stop_count": frame.tab_stop_count,
                 "viewport_size": {
                     "width": frame.viewport_size.width.0,
@@ -148,11 +150,7 @@ impl A11yDebug {
             })
         });
 
-        let root = update
-            .tree
-            .as_ref()
-            .map(|tree| tree.root)
-            .and_then(|id| ephemeral.get(&id).cloned());
+        let root = ephemeral.get(&super::ROOT_NODE_ID).cloned();
 
         let value = serde_json::json!({
             "root": root,

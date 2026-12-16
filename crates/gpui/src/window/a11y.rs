@@ -1,3 +1,4 @@
+// Modified for studio vaai. Retain accessible subtrees across cached prepaint and submit deltas.
 //! Accessibility support, provided by [AccessKit][accesskit].
 //!
 //! For a guide to making your app accessible, see the
@@ -44,11 +45,9 @@
 //!
 //! ### Reporting UI changes
 //!
-//! Every frame, we build a [`TreeUpdate`] and send it to the platform-specific
-//! adapter. A [`TreeUpdate`] is a representation of a subset of the UI tree.
-//! When the adapter receives the update, it diffs it against the previous
-//! update, and calls platform-specific APIs to inform screen readers about the
-//! changes. Nodes may have been created, destroyed, or updated.
+//! Each adapter gets a complete tree on activation. Later frames reuse
+//! cached prepaint ranges and send only changed nodes or a focus change.
+//! An updated parent describes ordering and removal of its children.
 //!
 //! Each node has an ID, and this ID *should* be stable across frames. If a
 //! node's ID changes, then, from AccessKit's point of view, it is a different
@@ -87,16 +86,15 @@
 //! ### Responding to actions
 //!
 //! On adapter creation, we provide a callback to the adapter, which can be used
-//! to dispatch actions. This callback forwards to [`A11y::action_listeners`], a
-//! mapping from [`NodeId`]s to action handlers (basically just `Box<dyn
-//! Fn()>`).
+//! to dispatch actions. The rendered frame owns the action listeners alongside
+//! mouse listeners. Cached paint ranges move both kinds of listener together.
 //!
 //! This is populated in:
 //! - [`Window::on_a11y_action`], which is called by:
 //! - [`Interactivity::paint`], which is called by:
 //! - [`StatefulInteractiveElement::on_a11y_action`], which is a public-facing API
 //!
-//! These are cleared at the start of a frame, and re-populated during painting.
+//! Unmounted and repainted ranges drop their old listeners at the frame swap.
 //!
 //! [`NodeId`]: accesskit::NodeId
 
@@ -105,8 +103,8 @@ use crate::*;
 pub(crate) mod debug;
 
 use crate::{App, Bounds, FocusId, Pixels, SharedString, Window};
-use accesskit::{Action, NodeId, TreeUpdate};
-use gpui_util::collections::{FxHashMap, FxHashSet};
+use accesskit::{NodeId, TreeUpdate};
+use gpui_util::collections::{FxBuildHasher, FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::hash::{Hash, Hasher};
 use std::sync::{
@@ -117,9 +115,31 @@ use std::sync::{
 /// The fixed AccessKit node ID used for the root of every window's a11y tree.
 pub(crate) const ROOT_NODE_ID: NodeId = NodeId(0);
 
-/// A listener for an accessibility action on a specific node.
+/// A cached prepaint range contributes a contiguous set of children to the
+/// nearest accessible ancestor. A view can contribute zero, one or many roots.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PrepaintIndex {
+    parent: Option<NodeId>,
+    children: usize,
+}
+
+// A virtual list can discard a speculative layout and prepaint the same
+// elements again at a different scroll offset in the very same frame.
+pub(super) struct Checkpoint {
+    seen: usize,
+    built: usize,
+    focus: Option<NodeId>,
+    active_descendant: Option<NodeId>,
+}
+
 pub(crate) type A11yActionListener =
-    Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App) + 'static>;
+    Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App)>;
+
+pub(super) struct ActionListener {
+    pub(super) id: NodeId,
+    pub(super) action: accesskit::Action,
+    pub(super) listener: A11yActionListener,
+}
 
 /// Per-window accessibility state.
 ///
@@ -150,15 +170,18 @@ pub(crate) struct A11y {
     pub(crate) nodes: A11yNodeBuilder,
     pub(crate) focus_ids: FxHashMap<NodeId, FocusId>,
     pub(crate) node_bounds: FxHashMap<NodeId, Bounds<Pixels>>,
-    pub(crate) action_listeners: FxHashMap<NodeId, Vec<(Action, A11yActionListener)>>,
+    active_descendants: FxHashSet<NodeId>,
+    /// An adapter may reconnect between two draws. It then knows only its
+    /// initial root, even if the last frame was also accessible.
+    pub(super) needs_snapshot: Arc<AtomicBool>,
     /// The window's title, used to label the root node so assistive
     /// technology can tell windows apart.
     window_title: Option<SharedString>,
     /// The focus id we most recently reported as having no accessibility node,
     /// used to log at most once per focus change rather than every frame.
     last_focus_without_node: Option<FocusId>,
-    /// Retains the last tree update (and, in debug builds, per-node provenance)
-    /// so it can be dumped via [`crate::Window::debug_a11y_tree_json`].
+    last_focus: Option<NodeId>,
+    /// Frame metadata for [`crate::Window::debug_a11y_tree_json`].
     debug: debug::A11yDebug,
     /// Maps a view's [`EntityId`] to its `Render` type name
     #[cfg(debug_assertions)]
@@ -178,9 +201,11 @@ impl A11y {
             nodes: A11yNodeBuilder::new(),
             focus_ids: FxHashMap::default(),
             node_bounds: FxHashMap::default(),
-            action_listeners: FxHashMap::default(),
+            active_descendants: FxHashSet::default(),
+            needs_snapshot: Arc::new(AtomicBool::new(true)),
             window_title,
             last_focus_without_node: None,
+            last_focus: None,
             debug: debug::A11yDebug::default(),
             #[cfg(debug_assertions)]
             view_type_names: FxHashMap::default(),
@@ -258,6 +283,7 @@ impl A11y {
     }
 
     pub(crate) fn set_active_descendant(&mut self, node_id: NodeId) {
+        self.active_descendants.insert(node_id);
         // The active descendant must be a descendant of the focused container,
         // not the focused node itself.
         if self.nodes.node_is_focused(node_id) {
@@ -273,31 +299,112 @@ impl A11y {
         }
     }
 
-    /// Clear per-frame state and push the root node to start a new frame.
-    pub(crate) fn begin_frame(&mut self) {
-        self.focus_ids.clear();
-        self.node_bounds.clear();
-        self.action_listeners.clear();
+    /// Repaint from scratch on activation, including after a reconnect with
+    /// no intervening inactive frame. Bounds and focus belong to live nodes.
+    pub(super) fn begin_frame(&mut self) -> bool {
+        let snapshot = self.needs_snapshot.swap(false, Ordering::SeqCst);
+        if snapshot {
+            self.nodes.retained.clear();
+            #[cfg(debug_assertions)]
+            self.nodes.node_info.clear();
+        }
         self.nodes.begin_frame(self.window_title.as_ref());
+        snapshot
+    }
+
+    pub(super) fn deactivate(&mut self) {
+        self.nodes = A11yNodeBuilder::new();
+        self.node_bounds.clear();
+        self.focus_ids.clear();
+        self.active_descendants.clear();
+        self.last_focus = None;
+        self.debug = debug::A11yDebug::default();
+    }
+
+    /// Called only on fresh prepaint. A node can lose its focus handle or
+    /// active-descendant role while retaining the same id.
+    pub(crate) fn register_node(&mut self, id: NodeId, bounds: Bounds<Pixels>) {
+        self.node_bounds.insert(id, bounds);
+        self.focus_ids.remove(&id);
+        self.active_descendants.remove(&id);
+    }
+
+    pub(super) fn prepaint_index(&self) -> PrepaintIndex {
+        PrepaintIndex {
+            parent: self.nodes.ids_stack.last().copied(),
+            children: self
+                .nodes
+                .nodes_stack
+                .last()
+                .map_or(0, |n| n.children().len()),
+        }
+    }
+
+    pub(super) fn reuse_prepaint(
+        &mut self,
+        range: std::ops::Range<PrepaintIndex>,
+        focus: Option<FocusId>,
+    ) {
+        let Some(parent) = range.start.parent else {
+            return;
+        };
+        debug_assert_eq!(range.end.parent, Some(parent));
+        // Read roots from the old parent. The new parent may have acquired
+        // earlier siblings, or a previously unexposed wrapper may have a role.
+        for index in range.start.children..range.end.children {
+            let id = self.nodes.retained[&parent].children()[index];
+            if self.reuse_node(id, focus) {
+                self.nodes.current_node_mut().unwrap().push_child(id);
+            }
+        }
+    }
+
+    /// Restore membership and re-evaluate focus in the current ancestry.
+    /// The nodes themselves, including synthetic text runs, stay in place.
+    fn reuse_node(&mut self, id: NodeId, focus: Option<FocusId>) -> bool {
+        if !self.nodes.can_push(id) {
+            return false;
+        }
+        self.nodes.ids_stack.push(id);
+        if focus.is_some() && self.focus_ids.get(&id).copied() == focus {
+            self.set_focus(id);
+        }
+        if self.active_descendants.contains(&id) {
+            self.set_active_descendant(id);
+        }
+        for index in 0..self.nodes.retained[&id].children().len() {
+            let child = self.nodes.retained[&id].children()[index];
+            self.reuse_node(child, focus);
+        }
+        self.nodes.ids_stack.pop();
+        true
     }
 
     /// Finalize the tree and produce a [`TreeUpdate`] for the platform adapter.
     pub(crate) fn end_frame(&mut self, frame: debug::FrameDebugInfo) -> TreeUpdate {
+        let built = self.nodes.all_nodes.len() + self.nodes.nodes_stack.len();
         let update = self.nodes.finalize();
+        self.last_focus = Some(update.focus);
+        self.node_bounds.retain(|id, _| self.nodes.has_node(*id));
+        self.focus_ids.retain(|id, _| self.nodes.has_node(*id));
+        self.active_descendants
+            .retain(|id| self.nodes.has_node(*id));
         self.debug.capture(
-            &update,
-            self.nodes.focus,
-            self.nodes.active_descendant,
+            &self.nodes,
+            built,
+            update.nodes.len(),
             self.window_title.as_ref(),
             frame,
         );
-        #[cfg(debug_assertions)]
-        self.debug.capture_node_info(&self.nodes.node_info);
         update
     }
 
+    pub(super) fn last_focus(&self) -> Option<NodeId> {
+        self.last_focus
+    }
+
     pub(crate) fn debug_tree_json(&self) -> Option<String> {
-        self.debug.to_json()
+        self.debug.to_json(&self.nodes)
     }
 }
 
@@ -373,10 +480,12 @@ impl<'a> A11ySubtreeBuilder<'a> {
 pub(crate) struct A11yNodeBuilder {
     ids_stack: SmallVec<[NodeId; 16]>,
     nodes_stack: SmallVec<[accesskit::Node; 16]>,
-    /// This is the exact type required by accesskit, so we can't just make it a
-    /// `FxHashMap<NodeId, Node>` to remove the need for `seen_ids`
+    /// Last complete tree, also used for debug inspection. A frame builds
+    /// only the nodes that ran prepaint. Replayed nodes never enter all_nodes.
+    retained: FxHashMap<NodeId, accesskit::Node>,
     all_nodes: Vec<(NodeId, accesskit::Node)>,
-    seen_ids: FxHashSet<NodeId>,
+    // Insertion order lets a discarded prepaint roll back to its checkpoint.
+    seen_ids: indexmap::IndexSet<NodeId, FxBuildHasher>,
     /// The node that GPUI considers focused. Note that this may be different to
     /// what is reported to accesskit - see [`Self::active_descendant`]
     focus: Option<NodeId>,
@@ -394,8 +503,9 @@ impl A11yNodeBuilder {
         Self {
             ids_stack: SmallVec::new(),
             nodes_stack: SmallVec::new(),
+            retained: FxHashMap::default(),
             all_nodes: Vec::new(),
-            seen_ids: FxHashSet::default(),
+            seen_ids: Default::default(),
             focus: None,
             active_descendant: None,
             #[cfg(debug_assertions)]
@@ -462,6 +572,30 @@ impl A11yNodeBuilder {
         self.nodes_stack.last_mut()
     }
 
+    pub(super) fn checkpoint(&self) -> Checkpoint {
+        Checkpoint {
+            seen: self.seen_ids.len(),
+            built: self.all_nodes.len(),
+            focus: self.focus,
+            active_descendant: self.active_descendant,
+        }
+    }
+
+    pub(super) fn rollback(&mut self, index: PrepaintIndex, checkpoint: Checkpoint) {
+        debug_assert_eq!(self.ids_stack.last().copied(), index.parent);
+        if let Some(parent) = self.current_node_mut() {
+            parent.set_children(parent.children()[..index.children].to_vec());
+        }
+        self.seen_ids.truncate(checkpoint.seen);
+        #[cfg(debug_assertions)]
+        for (id, _) in &self.all_nodes[checkpoint.built..] {
+            self.node_info.remove(id);
+        }
+        self.all_nodes.truncate(checkpoint.built);
+        self.focus = checkpoint.focus;
+        self.active_descendant = checkpoint.active_descendant;
+    }
+
     /// Pop the current node off the stack and finalize it into the all_nodes
     /// list.
     pub(crate) fn pop(&mut self) {
@@ -478,8 +612,7 @@ impl A11yNodeBuilder {
         self.ids_stack.clear();
         self.nodes_stack.clear();
         self.seen_ids.clear();
-        #[cfg(debug_assertions)]
-        self.node_info.clear();
+        self.seen_ids.insert(ROOT_NODE_ID);
         let mut root_node = accesskit::Node::new(accesskit::Role::Window);
         if let Some(title) = window_title {
             root_node.set_label(title.to_string());
@@ -494,6 +627,10 @@ impl A11yNodeBuilder {
     /// Returns whether a node with the given ID has been pushed in this frame.
     pub(crate) fn has_node(&self, id: NodeId) -> bool {
         id == ROOT_NODE_ID || self.seen_ids.contains(&id)
+    }
+
+    pub(super) fn contains_rendered_node(&self, id: NodeId) -> bool {
+        self.retained.contains_key(&id)
     }
 
     /// Returns whether `id` is the node currently reported as focused.
@@ -585,14 +722,41 @@ impl A11yNodeBuilder {
             focus,
         };
 
-        Self::repair_tree_update(update)
+        // The adapter and our snapshot share one lifetime. AccessKit removes
+        // whole subtrees when their parent no longer lists them. A returning
+        // id must be sent in full, even if its old contents were identical.
+        let mut update = self.repair_tree_update(update);
+        let mut detached = Vec::new();
+        update.nodes.retain(|(id, node)| {
+            if let Some(old) = self.retained.get(id) {
+                if old == node {
+                    return false;
+                }
+                if old.children() != node.children() {
+                    detached.extend_from_slice(old.children());
+                }
+            }
+            self.retained.insert(*id, node.clone());
+            true
+        });
+        // Only changed edges can detach a subtree. Stop at a live root even
+        // if it moved to another parent.
+        while let Some(id) = detached.pop() {
+            if !self.seen_ids.contains(&id)
+                && let Some(old) = self.retained.remove(&id)
+            {
+                detached.extend_from_slice(old.children());
+                #[cfg(debug_assertions)]
+                self.node_info.remove(&id);
+            }
+        }
+        update
     }
 
     /// Accesskit panics on invalid [`TreeUpdate`]s. This function defensively
     /// checks invariants that accesskit panics on, and tries to fix them.
-    fn repair_tree_update(mut update: TreeUpdate) -> TreeUpdate {
-        let node_ids: FxHashSet<NodeId> = update.nodes.iter().map(|(id, _)| *id).collect();
-
+    fn repair_tree_update(&self, mut update: TreeUpdate) -> TreeUpdate {
+        let node_ids = &self.seen_ids;
         // Focus must point to a node in the tree.
         if !node_ids.contains(&update.focus) {
             log::error!(
@@ -604,7 +768,7 @@ impl A11yNodeBuilder {
             update.focus = ROOT_NODE_ID;
         }
 
-        // Every child reference must point to a node in the update.
+        // A child can be either freshly produced or retained from the last update.
         for (id, node) in &mut update.nodes {
             let has_invalid_child = node
                 .children()
@@ -614,7 +778,7 @@ impl A11yNodeBuilder {
                 let children = node.children();
                 let invalid_count = children
                     .iter()
-                    .filter(|child_id| !node_ids.contains(child_id))
+                    .filter(|&child_id| !node_ids.contains(child_id))
                     .count();
                 log::error!(
                     "a11y: Node {:?} references {} children not present in the tree. \

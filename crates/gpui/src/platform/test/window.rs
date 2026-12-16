@@ -1,3 +1,4 @@
+// Modified for studio vaai. Exercise the platform accessibility contract in tests and headless replays.
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
     HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
@@ -19,7 +20,8 @@ use std::{
 };
 
 pub(crate) struct TestWindowState {
-    a11y_callbacks: Option<crate::A11yCallbacks>,
+    pub(crate) a11y_callbacks: Option<crate::A11yCallbacks>,
+    pub(crate) a11y_update: Option<Box<dyn FnMut(accesskit::TreeUpdate)>>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -131,6 +133,7 @@ impl TestWindow {
             edited: false,
             document_path: None,
             previewed_file: None,
+            a11y_update: None,
             should_close_handler: None,
             close_callback: None,
             hit_test_window_control_callback: None,
@@ -402,6 +405,12 @@ impl TestWindow {
 impl PlatformWindow for TestWindow {
     fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
         self.0.lock().a11y_callbacks = Some(callbacks);
+    }
+
+    fn a11y_tree_update(&self, update: accesskit::TreeUpdate) {
+        if let Some(adapter) = &mut self.0.lock().a11y_update {
+            adapter(update);
+        }
     }
 
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {

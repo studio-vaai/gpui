@@ -2157,6 +2157,7 @@ dependencies = [
  "heapless",
  "icu_segmenter",
  "image",
+ "indexmap",
  "inventory",
  "itertools 0.14.0",
  "jiff 0.2.46",
